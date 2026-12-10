@@ -47,10 +47,10 @@ class StockPickingReturnLotTest(TransactionCase):
                 "move_ids": [
                     Command.create(
                         {
-                            "name": cls.product.name,
+                            "reference": cls.product.name,
                             "product_id": cls.product.id,
                             "product_uom_qty": 3,
-                            "product_uom": cls.product.uom_id.id,
+                            "uom_id": cls.product.uom_id.id,
                             "location_id": cls.stock_location.id,
                             "location_dest_id": cls.customer_location.id,
                         },
@@ -63,9 +63,9 @@ class StockPickingReturnLotTest(TransactionCase):
         cls.picking._action_done()
 
     @classmethod
-    def create_return_wiz(cls, picking):
-        wizard = cls.env["stock.return.picking"].create({"picking_id": picking.id})
-        return wizard
+    def create_return_picking(cls, picking):
+        action = picking.action_return()
+        return cls.env["stock.picking"].browse(action["res_id"])
 
     def _create_picking(self, product=None):
         if not product:
@@ -79,10 +79,10 @@ class StockPickingReturnLotTest(TransactionCase):
                 "move_ids": [
                     Command.create(
                         {
-                            "name": product.name,
+                            "reference": product.name,
                             "product_id": product.id,
                             "product_uom_qty": 1,
-                            "product_uom": product.uom_id.id,
+                            "uom_id": product.uom_id.id,
                             "location_id": self.stock_location.id,
                             "location_dest_id": self.customer_location.id,
                         },
@@ -93,10 +93,10 @@ class StockPickingReturnLotTest(TransactionCase):
         self.env["stock.move"].create(
             {
                 "picking_id": picking.id,
-                "name": product.name,
+                "reference": product.name,
                 "product_id": product.id,
                 "product_uom_qty": 1,
-                "product_uom": self.product.uom_id.id,
+                "uom_id": self.product.uom_id.id,
                 "location_id": self.stock_location.id,
                 "location_dest_id": self.customer_location.id,
             }
@@ -112,82 +112,73 @@ class StockPickingReturnLotTest(TransactionCase):
 
     def test_restrict_qty(self):
         self.picking.picking_type_id.restrict_return_qty = True
-        wiz = self.create_return_wiz(self.picking)
-        return_line = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_1: m.lot_id == lot
+        ret_pick = self.create_return_picking(self.picking)
+        ret_pick.action_return_all()
+        return_move = ret_pick.move_ids.filtered(
+            lambda m, lot=self.lot_1: m.restrict_lot_id == lot
         )
-        return_line.quantity = 2
         with self.assertRaisesRegex(
             UserError, "more quantities than delivered is not allowed"
         ):
             with self.env.cr.savepoint():
-                wiz.action_create_returns()
+                return_move.product_uom_qty = 2
 
         self.picking.picking_type_id.restrict_return_qty = False
-        wiz.action_create_returns()
+        return_move.product_uom_qty = 2
+        ret_pick.action_confirm()
+        ret_pick.action_assign()
 
     def test_incorrect_lot(self):
         self.picking.picking_type_id.restrict_return_qty = True
-        wiz = self.create_return_wiz(self.picking)
-        return_line = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_1: m.lot_id == lot
+        ret_pick = self.create_return_picking(self.picking)
+        ret_pick.action_return_all()
+        return_move = ret_pick.move_ids.filtered(
+            lambda m, lot=self.lot_1: m.restrict_lot_id == lot
         )
-        return_line.lot_id = self.lot_3
+        return_move.restrict_lot_id = self.lot_3
         with self.assertRaisesRegex(
             UserError, "more quantities than delivered is not allowed"
         ):
             with self.env.cr.savepoint():
-                wiz.action_create_returns()
+                ret_pick.button_validate()
 
         self.picking.picking_type_id.restrict_return_qty = False
-        wiz.action_create_returns()
+        ret_pick.action_confirm()
+        ret_pick.action_assign()
 
     def test_partial_return(self):
-        wiz = self.create_return_wiz(self.picking)
-        self.assertEqual(len(wiz.product_return_moves), 2)
-        return_line_1 = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_1: m.lot_id == lot
-        )
-        return_line_2 = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_2: m.lot_id == lot
-        )
-        self.assertEqual(return_line_1.quantity, 1)
-        self.assertEqual(return_line_2.quantity, 2)
-        return_line_2.quantity = 1
-        picking_returned_id = wiz.action_create_returns()["res_id"]
-        picking_returned = self.picking_obj.browse(picking_returned_id)
-        move_1 = picking_returned.move_ids.filtered(
+        ret_pick = self.create_return_picking(self.picking)
+        self.assertEqual(len(ret_pick.move_ids), 2)
+        ret_pick.action_return_all()
+        move_1 = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_1: m.restrict_lot_id == lot
         )
-        move_2 = picking_returned.move_ids.filtered(
+        move_2 = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_2: m.restrict_lot_id == lot
         )
+        self.assertEqual(move_1.product_uom_qty, 1)
+        self.assertEqual(move_2.product_uom_qty, 2)
+        move_2.product_uom_qty = 1
+        ret_pick.action_confirm()
+        ret_pick.action_assign()
         self.assertEqual(move_1.move_line_ids.lot_id, self.lot_1)
         self.assertEqual(move_2.move_line_ids.lot_id, self.lot_2)
         self.assertEqual(move_2.product_qty, 1)
 
     def test_full_return_after_partial_return(self):
         self.test_partial_return()
-        wiz = self.create_return_wiz(self.picking)
-        self.assertEqual(len(wiz.product_return_moves), 2)
-
-        return_line_1 = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_1: m.lot_id == lot
-        )
-        return_line_2 = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_2: m.lot_id == lot
-        )
-        self.assertEqual(return_line_1.quantity, 0)
-        self.assertEqual(return_line_2.quantity, 1)
-        picking_returned_id = wiz.action_create_returns_all()["res_id"]
-        picking_returned = self.picking_obj.browse(picking_returned_id)
-        move_1 = picking_returned.move_ids.filtered(
+        ret_pick = self.create_return_picking(self.picking)
+        ret_pick.action_return_all()
+        move_1 = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_1: m.restrict_lot_id == lot
         )
-        move_2 = picking_returned.move_ids.filtered(
+        move_2 = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_2: m.restrict_lot_id == lot
         )
         self.assertFalse(move_1)
+        self.assertEqual(move_2.product_uom_qty, 1)
+        ret_pick.action_confirm()
+        ret_pick.action_assign()
         self.assertEqual(move_2.move_line_ids.lot_id, self.lot_2)
         self.assertEqual(move_2.product_qty, 1)
 
@@ -199,24 +190,19 @@ class StockPickingReturnLotTest(TransactionCase):
             self.product, self.stock_location, 1, lot_id=self.lot_2
         )
         picking = self._create_validate_picking()
-        wiz = self.create_return_wiz(picking)
-        self.assertEqual(len(wiz.product_return_moves), 2)
-        return_line_1 = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_1: m.lot_id == lot
-        )
-        return_line_2 = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_2: m.lot_id == lot
-        )
-        self.assertEqual(return_line_1.quantity, 1)
-        self.assertEqual(return_line_2.quantity, 1)
-        picking_returned_id = wiz.action_create_returns_all()["res_id"]
-        picking_returned = self.picking_obj.browse(picking_returned_id)
-        move_1 = picking_returned.move_ids.filtered(
+        ret_pick = self.create_return_picking(picking)
+        self.assertEqual(len(ret_pick.move_ids), 2)
+        ret_pick.action_return_all()
+        move_1 = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_1: m.restrict_lot_id == lot
         )
-        move_2 = picking_returned.move_ids.filtered(
+        move_2 = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_2: m.restrict_lot_id == lot
         )
+        self.assertEqual(move_1.product_uom_qty, 1)
+        self.assertEqual(move_2.product_uom_qty, 1)
+        ret_pick.action_confirm()
+        ret_pick.action_assign()
         self.assertEqual(move_1.move_line_ids.lot_id, self.lot_1)
         self.assertEqual(move_2.move_line_ids.lot_id, self.lot_2)
         self.assertEqual(move_2.product_qty, 1)
@@ -226,18 +212,16 @@ class StockPickingReturnLotTest(TransactionCase):
             self.product, self.stock_location, 2, lot_id=self.lot_1
         )
         picking = self._create_validate_picking()
-        wiz = self.create_return_wiz(picking)
-        self.assertEqual(len(wiz.product_return_moves), 2)
-        return_lines = wiz.product_return_moves.filtered(
-            lambda m, lot=self.lot_1: m.lot_id == lot
-        )
-        self.assertEqual(return_lines[0].quantity, 1)
-        self.assertEqual(return_lines[1].quantity, 1)
-        picking_returned_id = wiz.action_create_returns_all()["res_id"]
-        picking_returned = self.picking_obj.browse(picking_returned_id)
-        moves = picking_returned.move_ids.filtered(
+        ret_pick = self.create_return_picking(picking)
+        self.assertEqual(len(ret_pick.move_ids), 2)
+        ret_pick.action_return_all()
+        moves = ret_pick.move_ids.filtered(
             lambda m, lot=self.lot_1: m.restrict_lot_id == lot
         )
+        self.assertEqual(moves[0].product_uom_qty, 1)
+        self.assertEqual(moves[1].product_uom_qty, 1)
+        ret_pick.action_confirm()
+        ret_pick.action_assign()
         self.assertEqual(moves.move_line_ids.lot_id, self.lot_1)
         self.assertEqual(moves[0].product_qty, 1)
         self.assertEqual(moves[1].product_qty, 1)
